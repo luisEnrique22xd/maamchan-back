@@ -188,3 +188,133 @@ class DashboardSummaryView(APIView):
             },
             "top_sellers": top_sellers
         })
+from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from django.db.models import Sum
+from django.utils.dateparse import parse_date
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from .models import Product, SaleItem, Sale
+
+def money(val: Decimal) -> Decimal:
+    return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+@action(detail=False, methods=["get"], url_path="campaign-report")
+def campaign_report(self, request):
+    start_str = request.query_params.get("start_date")
+    start_date = parse_date(start_str) if start_str else datetime.now().date()
+    end_date = start_date + timedelta(days=20)  # Campaña de 21 días
+    inventory_type = request.query_params.get("inventory_type")  # 'INTERNO' o 'CEDIS'
+
+    qs = Product.objects.filter(is_active=True).select_related("category")
+    if inventory_type in ("INTERNO", "CEDIS"):
+        qs = qs.filter(inventory_type=inventory_type)
+
+    # Apartados: unidades en ventas PENDIENTES dentro de los 21 días de campaña
+    reserved_map = dict(
+        SaleItem.objects.filter(
+            sale__status=Sale.Status.PENDIENTE,
+            sale__created_at__date__gte=start_date,
+            sale__created_at__date__lte=end_date,
+        )
+        .values("product_id")
+        .annotate(total_reserved=Sum("quantity"))
+        .values_list("product_id", "total_reserved")
+    )
+
+    rows = []
+    totales = {
+        "existencia": 0,
+        "apartados": 0,
+        "disponibles": 0,
+        "valor_inventario_catalogo": Decimal("0.00"),
+        "valor_inventario_vendedora": Decimal("0.00"),
+    }
+
+    for p in qs.order_by("code"):
+        existencia = int(p.stock or 0)
+        apartados = max(0, int(reserved_map.get(p.id, 0) or 0))
+        disponibles = max(0, existencia - apartados)
+
+        valor_catalogo = money(Decimal(str(p.public_price or "0.00")))
+        valor_vendedora = money(valor_catalogo * Decimal("0.70"))
+
+        rows.append({
+            "clave": p.code,
+            "descripcion": p.name,
+            "existencia": existencia,
+            "apartados": apartados,
+            "disponibles": disponibles,
+            "valor_catalogo": f"{valor_catalogo:.2f}",
+            "valor_vendedora": f"{valor_vendedora:.2f}",
+        })
+
+        totales["existencia"] += existencia
+        totales["apartados"] += apartados
+        totales["disponibles"] += disponibles
+        totales["valor_inventario_catalogo"] += money(Decimal(disponibles) * valor_catalogo)
+        totales["valor_inventario_vendedora"] += money(Decimal(disponibles) * valor_vendedora)
+
+    return Response({
+        "campaign_days": 21,
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "inventory_type": inventory_type or "TODOS",
+        "items": rows,
+        "totals": {
+            "existencia": totales["existencia"],
+            "apartados": totales["apartados"],
+            "disponibles": totales["disponibles"],
+            "valor_inventario_catalogo": f"{money(totales['valor_inventario_catalogo']):.2f}",
+            "valor_inventario_vendedora": f"{money(totales['valor_inventario_vendedora']):.2f}",
+        },
+    })        
+    
+from django.db.models import Count, Sum
+from rest_framework import viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from .models import Sale
+from .serializers import SaleSerializer
+
+TLAXCALA_ZONE_COORDS = {
+    "Tlaxcala": (19.3139, -98.2378),
+    "Apizaco": (19.4136, -98.1419),
+    "Huamantla": (19.3156, -97.9258),
+    "Chiautempan": (19.3186, -98.1942),
+    "San José Xicohténcatl": (19.3025, -98.2330),
+    "Calpulalpan": (19.5917, -98.5694),
+    "Zacatelco": (19.2167, -98.2417),
+}
+
+
+class SaleViewSet(viewsets.ModelViewSet):
+    queryset = Sale.objects.all()
+    serializer_class = SaleSerializer
+
+    @action(detail=False, methods=["get"], url_path="zone-report")
+    def zone_report(self, request):
+        qs = Sale.objects.exclude(status=Sale.Status.CANCELADO)
+
+        grouped = (
+            qs.values("zone")
+            .annotate(
+                total_sales=Count("id"),
+                total_revenue=Sum("total_amount"),
+            )
+            .order_by("-total_revenue")
+        )
+
+        zones = []
+        for row in grouped:
+            zone_name = (row.get("zone") or "Tlaxcala").strip()
+            lat, lng = TLAXCALA_ZONE_COORDS.get(zone_name, (19.3182, -98.2375))
+            zones.append({
+                "zone": zone_name,
+                "lat": lat,
+                "lng": lng,
+                "total_sales": row["total_sales"],
+                "total_revenue": float(row["total_revenue"] or 0),
+            })
+
+        return Response({"zones": zones})
