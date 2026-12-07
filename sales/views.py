@@ -28,26 +28,78 @@ class ProductViewSet(viewsets.ModelViewSet):
 
         return queryset
 
+# class SaleViewSet(viewsets.ModelViewSet):
+#     queryset = Sale.objects.all()
+#     serializer_class = SaleSerializer
+#     permission_classes = [permissions.IsAuthenticated]
+    
+#     def get_queryset(self):
+#         user = self.request.user
+
+#         # 0. FILTRADO JERÁRQUICO POR RED DE VENTAS
+#         if user.is_superuser or user.role_primary == 'DIRECTORA':
+#             # La Directora ve absolutamente todas las ventas de la red
+#             queryset = Sale.objects.select_related('seller', 'seller__coordinadora').all()
+#         elif user.role_primary == 'COORDINADORA':
+#             # La Coordinadora ve sus propias ventas + las de sus vendedoras a cargo
+#             equipo_ids = user.vendedoras_a_cargo.values_list('id', flat=True)
+#             queryset = Sale.objects.filter(
+#                 Q(seller=user) | Q(seller_id__in=equipo_ids)
+#             ).select_related('seller', 'seller__coordinadora')
+#         else:
+#             # La Vendedora común solo ve sus propias ventas
+#             queryset = Sale.objects.filter(seller=user).select_related('seller', 'seller__coordinadora')
+
+#         # 1. Filtro por estado (PENDIENTE, PAGADO, CANCELADO)
+#         status_param = self.request.query_params.get('status')
+#         if status_param:
+#             queryset = queryset.filter(status=status_param.upper())
+
+#         # 2. Filtro por tipo de venta (CONTADO, CREDITO, ANTICIPO)
+#         sale_type = self.request.query_params.get('sale_type')
+#         if sale_type:
+#             queryset = queryset.filter(sale_type=sale_type.upper())
+
+#         # 3. Búsqueda por nombre de cliente (búsqueda parcial insensible a mayúsculas)
+#         customer = self.request.query_params.get('customer')
+#         if customer:
+#             queryset = queryset.filter(customer_name__icontains=customer)
+
+#         # 4. Rango de fechas (formato: YYYY-MM-DD)
+#         start_date = self.request.query_params.get('start_date')
+#         end_date = self.request.query_params.get('end_date')
+#         if start_date:
+#             queryset = queryset.filter(created_at__date__gte=start_date)
+#         if end_date:
+#             queryset = queryset.filter(created_at__date__lte=end_date)
+
+#         return queryset.order_by('-created_at')
+
+#     def perform_create(self, serializer):
+#         serializer.save(seller=self.request.user)
+from django.db.models import Count, Q, Sum
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
+
+
 class SaleViewSet(viewsets.ModelViewSet):
     queryset = Sale.objects.all()
     serializer_class = SaleSerializer
     permission_classes = [permissions.IsAuthenticated]
-    
+
     def get_queryset(self):
         user = self.request.user
 
         # 0. FILTRADO JERÁRQUICO POR RED DE VENTAS
         if user.is_superuser or user.role_primary == 'DIRECTORA':
-            # La Directora ve absolutamente todas las ventas de la red
             queryset = Sale.objects.select_related('seller', 'seller__coordinadora').all()
         elif user.role_primary == 'COORDINADORA':
-            # La Coordinadora ve sus propias ventas + las de sus vendedoras a cargo
             equipo_ids = user.vendedoras_a_cargo.values_list('id', flat=True)
             queryset = Sale.objects.filter(
                 Q(seller=user) | Q(seller_id__in=equipo_ids)
             ).select_related('seller', 'seller__coordinadora')
         else:
-            # La Vendedora común solo ve sus propias ventas
             queryset = Sale.objects.filter(seller=user).select_related('seller', 'seller__coordinadora')
 
         # 1. Filtro por estado (PENDIENTE, PAGADO, CANCELADO)
@@ -60,7 +112,7 @@ class SaleViewSet(viewsets.ModelViewSet):
         if sale_type:
             queryset = queryset.filter(sale_type=sale_type.upper())
 
-        # 3. Búsqueda por nombre de cliente (búsqueda parcial insensible a mayúsculas)
+        # 3. Búsqueda por nombre de cliente
         customer = self.request.query_params.get('customer')
         if customer:
             queryset = queryset.filter(customer_name__icontains=customer)
@@ -77,6 +129,56 @@ class SaleViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(seller=self.request.user)
+
+    @action(detail=True, methods=['post'], url_path='cancel')
+    def cancel(self, request, pk=None):
+        sale = self.get_object()
+
+        if sale.status == 'CANCELADO':
+            return Response(
+                {'detail': 'La venta ya está cancelada.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        sale.status = 'CANCELADO'
+        sale.save(update_fields=['status'])
+
+        return Response(
+            {
+                'detail': 'Venta cancelada correctamente.',
+                'id': sale.id,
+                'status': sale.status,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=False, methods=['get'], url_path='zone-report')
+    def zone_report(self, request):
+        # Si tu modelo Sale tiene campo 'zone', agrúpalas excluyendo canceladas
+        qs = self.get_queryset().exclude(status='CANCELADO')
+        if not hasattr(Sale, 'zone'):
+            return Response({'zones': []}, status=status.HTTP_200_OK)
+
+        grouped = (
+            qs.exclude(zone__isnull=True)
+            .exclude(zone='')
+            .values('zone')
+            .annotate(
+                total_sales=Count('id'),
+                total_revenue=Sum('total_amount'),
+            )
+            .order_by('-total_revenue')
+        )
+
+        zones = [
+            {
+                'zone': row['zone'],
+                'total_sales': row['total_sales'],
+                'total_revenue': float(row['total_revenue'] or 0),
+            }
+            for row in grouped
+        ]
+        return Response({'zones': zones}, status=status.HTTP_200_OK)
 
 
 class PaymentViewSet(viewsets.ModelViewSet):
